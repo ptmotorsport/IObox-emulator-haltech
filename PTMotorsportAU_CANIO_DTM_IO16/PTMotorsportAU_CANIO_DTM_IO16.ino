@@ -2,6 +2,7 @@
 // Modified by Peter at PT Motorsport AU to suit the line of PT Motorsport products
 // This code is for the v1.3 IO-MINI Board & v1.1 IO-DTM Board
 // Revised for new Muxed CAN Protocol
+// Originally Created DEC 2025
 
 #include <mcp_can.h>
 #include <SPI.h>
@@ -630,8 +631,8 @@ void SendDPIValues_NewProtocol()
 			SpiConfigs[mux_index].lastState = DPI4in;
 		}
 
-		// Fake the voltage based off state so it behaves logically
-		voltage = map((state), 0, 1, 0, 5000);
+		// Fake the voltage based off state so reported values behave logically
+		voltage = state ? 5000 : 0;
 
 		// Byte 0: Mux ID (3=SPI) [7-5] and Mux Index [3-0]
 		DPIdata[0] = (MUX_ID_SPI << 5) | (mux_index & 0x0F);
@@ -746,19 +747,19 @@ void SendAnalogAndSPIStatus()
 	// SPI Voltage and State (0x332) - Uses the same 15-bit packing
 	byte SPIdata1[8] = {0};
 
-	// SPI 1-4 Voltage uses the same scaled value as AVI 1-4 (0-5000mV scale)
+	// SPI 1-4 State - Invert the read state based on the configured edge select for each SPI input
 	bool spi_state[4];
 	spi_state[0] = (!digitalRead(DPI1input) != SpiConfigs[0].edgeSelect);
 	spi_state[1] = (!digitalRead(DPI2input) != SpiConfigs[1].edgeSelect);
 	spi_state[2] = (!digitalRead(DPI3input) != SpiConfigs[2].edgeSelect);
 	spi_state[3] = (!digitalRead(DPI4input) != SpiConfigs[3].edgeSelect);
 
-	// Fake SPI voltage based off state
+	// SPI 1-4 Voltage (Fake values based off state, 5000mV if true, 0mV if false)
 	unsigned int spi_v[4];
-	spi_v[0] = map(spi_state[0], 0, 1, 0, 5000);
-	spi_v[1] = map(spi_state[1], 0, 1, 0, 5000);
-	spi_v[2] = map(spi_state[2], 0, 1, 0, 5000);
-	spi_v[3] = map(spi_state[3], 0, 1, 0, 5000);
+	spi_v[0] = spi_state[0] ? 5000 : 0;
+	spi_v[1] = spi_state[1] ? 5000 : 0;
+	spi_v[2] = spi_state[2] ? 5000 : 0;
+	spi_v[3] = spi_state[3] ? 5000 : 0;
 
 	// --- SPI 1 PACKING (15-bit Voltage: 0:6 - 1:0) ---
 	SPIdata1[0] |= (spi_state[0] << 7);
