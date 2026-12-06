@@ -139,20 +139,35 @@ volatile unsigned long lastInterruptTime = 0;
 const unsigned long timeoutInterval = 2000000; // 2 seconds in microseconds
 
 // Task Intervals (in milliseconds)
-unsigned long task1Interval = 100;	// 100ms (10hz) interval for keep alive frame
-unsigned long task2Interval = 10;	// 10ms (100hz) interval for AVI Status 0x330, 0x332, 0x333
-unsigned long task3Interval = 20;	// 20ms (50hz) interval for DPO safe state check
-unsigned long task4Interval = 50;	// 50ms (20hz) interval for SPI Status 0x6AB
-unsigned long task5Interval = 200;	// 200ms (5hz) interval for Blinking the LED
-unsigned long task6Interval = 2000; // 2000ms interval for serial print debug
-unsigned long task7Interval = 200;	// 200ms (5hz) interval for HBO Status (0x6AC)
-unsigned long task1Millis = 0;		// storage for millis counter
-unsigned long task2Millis = 0;		// storage for millis counter
-unsigned long task3Millis = 0;		// storage for millis counter
-unsigned long task4Millis = 0;		// storage for millis counter
-unsigned long task5Millis = 0;		// storage for millis counter
-unsigned long task6Millis = 0;		// storage for millis counter
-unsigned long task7Millis = 0;		// storage for millis counter
+unsigned long canLEDBlinkInterval = 200;	// 200ms (5hz) interval for Blinking the LED
+unsigned long canLEDBlinkMillis = 0;		// storage for millis counter
+
+// Protype functions to keep Arduino IDE happy
+void SendAnalogAndSPIStatus();
+void CheckDPOSafeSateTimeout();
+void SendDPIValues_NewProtocol();
+void SendKeepAlive();
+void SendHalfBridgeStatus();
+void debugPrint();
+
+// Task structure to hold interval, last run time, and handler function pointer
+struct Task
+{
+	uint32_t interval;
+	uint32_t lastRun;
+	void (*handler)();
+};
+
+// Define the tasks with their intervals and handler functions
+Task tasks[] =
+	{
+	  // {2000, 0, debugPrint}, // 2000ms interval for serial print debug, left commented out at the top for clarity & ease of enabling
+		{10, 0, SendAnalogAndSPIStatus},	// 10ms (100hz) interval for AVI Status
+		{20, 0, CheckDPOSafeSateTimeout},	// 20ms (50hz) interval for DPO safe state check
+		{50, 0, SendDPIValues_NewProtocol}, // 50ms (20hz) interval for SPI Status 0x6AB
+		// {100, 0, SendKeepAlive}, // 100ms (10hz) interval for keep alive frame
+		{200, 0, SendHalfBridgeStatus} // 200ms (5hz) interval for HBO Status
+};
 
 // =========================================================================
 // 4. HELPER FUNCTIONS
@@ -296,53 +311,31 @@ void loop()
 {
 	unsigned long currentMillis = millis(); // Get current time in milliseconds
 
-	// Execute task 1: Send Keep Alive
-	if (currentMillis - task1Millis >= task1Interval)
-	{
-		task1Millis = currentMillis;
-		SendKeepAlive();
-	}
-
-	// Execute task 2: Send AVI/SPI Status (New 0x330, 0x332, 0x333)
-	if (currentMillis - task2Millis >= task2Interval)
-	{
-		task2Millis = currentMillis;
-		SendAnalogAndSPIStatus(); // Renamed and changed
-	}
-
-	// Execute task 3: HBO Safety Check
-	if (currentMillis - task3Millis >= task3Interval)
-	{
-		task3Millis = currentMillis;
-		CheckDPOSafeSateTimeout(); // Function name retained for simplicity, now checks HBO timeout
-	}
-
-	// Execute task 4: Send DPI/SPI Input Status (New 0x6AB)
-	if (currentMillis - task4Millis >= task4Interval)
-	{
-		task4Millis = currentMillis;
-		SendDPIValues_NewProtocol(); // Renamed and changed
-	}
-
-	// Execute task 7: Send HBO Status (New 0x6AC)
-	if (currentMillis - task7Millis >= task7Interval)
-	{
-		task7Millis = currentMillis;
-		SendHalfBridgeStatus();
-	}
-
-	// Execute task 6: Debug Print
-	if (currentMillis - task6Millis >= task6Interval)
-	{
-		task6Millis = currentMillis;
-		// debugPrint();
-	}
+	RunTasks();
 
 	// read can buffer when interrupted and jump to canRead for processing.
 	if (!digitalRead(CAN0_INT)) // If CAN0_INT pin is low, read receive buffer
 	{
 		CAN0.readMsgBuf(&rxId, &len, rxBuf); // Read data: len = data length, buf = data byte(s)
 		canRead();
+	}
+}
+
+/**
+ * @brief Run scheduled tasks based on their intervals and last run time.
+ * Tasks are defined in tasks object array
+ */
+void RunTasks()
+{
+	uint32_t now = millis();
+
+	for (uint8_t i = 0; i < sizeof(tasks) / sizeof(tasks[0]); i++)
+	{
+		if ((uint32_t)(now - tasks[i].lastRun) >= tasks[i].interval)
+		{
+			tasks[i].lastRun += tasks[i].interval;
+			tasks[i].handler();
+		}
 	}
 }
 
@@ -521,9 +514,9 @@ void CheckDPOSafeSateTimeout()
 		// CAN Bus is Active: Blink LED and ensure pins are being driven by the last received command
 		unsigned long currentMillis = millis();
 
-		if (currentMillis - task5Millis >= task5Interval)
+		if (currentMillis - canLEDBlinkMillis >= canLEDBlinkInterval)
 		{
-			task5Millis = currentMillis;
+			canLEDBlinkMillis = currentMillis;
 			digitalWrite(LED_PIN, !digitalRead(LED_PIN)); // Blink the LED
 			DriveDigitalPin();							  // Ensures PWM is continuously running
 		}
