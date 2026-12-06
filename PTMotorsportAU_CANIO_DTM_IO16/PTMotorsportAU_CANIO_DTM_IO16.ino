@@ -311,10 +311,17 @@ void loop()
 {
 	unsigned long currentMillis = millis(); // Get current time in milliseconds
 
+	ProcessCanMessages();
 	RunTasks();
+}
 
+/**
+ * @brief Process incoming CAN messages in a loop until the interrupt pin goes high (no more messages).
+ */
+void ProcessCanMessages()
+{
 	// read can buffer when interrupted and jump to canRead for processing.
-	if (!digitalRead(CAN0_INT)) // If CAN0_INT pin is low, read receive buffer
+	while (!digitalRead(CAN0_INT)) // If CAN0_INT pin is low, read receive buffer
 	{
 		CAN0.readMsgBuf(&rxId, &len, rxBuf); // Read data: len = data length, buf = data byte(s)
 		canRead();
