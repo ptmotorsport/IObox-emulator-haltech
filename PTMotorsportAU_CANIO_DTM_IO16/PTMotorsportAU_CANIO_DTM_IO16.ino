@@ -20,6 +20,9 @@ MCP_CAN CAN0(4);   // set CS pin to 4
 // =========================================================================
 // 1. NEW CAN PROTOCOL DEFINITIONS (Based on Base ID 0x6A8)
 // =========================================================================
+// --- Base ID's ---
+const long unsigned int HALTECH_IO16_BASE_ID_A = 0x6A8;
+const long unsigned int HALTECH_IO16_BASE_ID_B = 0x6B0;
 
 // --- Incoming Messages (RX) ---
 // HBO Control (0x6A8) Mux ID 2 (Half Bridge) - Duty Cycle/Frequency control (HBO1, HBO2 only)
@@ -182,11 +185,42 @@ void setup()
 	Serial.println("IO Board Initializing (New Protocol)...");
 	delay(200);
 
+	// IO Box A or B Mode (A7 is analog only, hence the analog read)
+	pinMode(A7, INPUT);				  // Set the analog pin 7 as input (needs an external pullup resisitor 10k or 20k)
+	int analogValue = analogRead(A7); // Read the analog value from pin A7
+
+	// Adjust the CAN addresses based on the hardware BOX B switch:
+	// This is done early in to ensure the correct CAN IDs are used for the RX filters
+	if (analogValue < 512)
+	{														// Shift to IO Box B (0x6B0 base)
+		HBOControlCANAddress = HALTECH_IO16_BASE_ID_B;		// Used for HBO Control (0x6B0)
+		HBOConfigCANAddress = HALTECH_IO16_BASE_ID_B + 1U;	// Used for HBO Config 	(0x6B0 + 1 = 0x6B1)
+		HBOCStatusCANAddress = HALTECH_IO16_BASE_ID_B + 4U; // Used for HBO Status 	(0x6B0 + 4 = 0x6B4)
+
+		DPIsendCANAddress = HALTECH_IO16_BASE_ID_B + 3U; // IO16B SPI/DPI Status 	(0x6B0 + 3 = 0x6B3)
+		AVIsendCANAddress = AVI_STATUS_ID_1 + 4U;		 // IO16B AVI Status 1 		(0x330 + 4 = 0x334)
+		SPIsendCANAddress1 = SPI_STATUS_ID_1 + 4U;		 // IO16B SPI 1 Status(mv) 	(0x332 + 4 = 0x336)
+		SPIsendCANAddress2 = SPI_STATUS_ID_2 + 4U;		 // IO16B SPI 2 Status(freq) (0x333 + 4 = 0x337)
+	}
+
 	// initialize canbus with 1000kbit and 8mhz xtal
 	if (CAN0.begin(MCP_ANY, CAN_1000KBPS, MCP_8MHZ) == CAN_OK)
 		Serial.println("MCP2515 Initialized Successfully!");
 	else
 		Serial.println("Error Initializing MCP2515...");
+
+	// Accept only HBOControlCANAddress and HBOControlCANAddress + 1
+	// Mask 0x7FE ignores CAN ID bit 0, allowing both consecutive IDs
+	// to match filter value 0x6A8/0x6B0 while rejecting all other IDs.
+	CAN0.init_Mask(0, 0, 0x7FE);		  // RXB0 mask
+	CAN0.init_Filt(0, 0, HBOControlCANAddress); // RXF0
+	CAN0.init_Filt(1, 0, HBOControlCANAddress); // RXF1
+
+	CAN0.init_Mask(1, 0, 0x7FE);		  // RXB1 mask
+	CAN0.init_Filt(2, 0, HBOControlCANAddress); // RXF2
+	CAN0.init_Filt(3, 0, HBOControlCANAddress); // RXF3
+	CAN0.init_Filt(4, 0, HBOControlCANAddress); // RXF4
+	CAN0.init_Filt(5, 0, HBOControlCANAddress); // RXF5
 
 	// Set operation mode to normal so the MCP2515 sends acks to received data.
 	CAN0.setMode(MCP_NORMAL);
@@ -220,21 +254,6 @@ void setup()
 
 	// Set up the interrupt for DPI1 (pin D3) for frequency/duty cycle measurement
 	attachInterrupt(digitalPinToInterrupt(DPI1input), handleDPI1Interrupt, CHANGE);
-
-	// IO Box A or B Mode (A7 is analog only, hence the analog read)
-	pinMode(A7, INPUT);				  // Set the analog pin 7 as input (needs an external pullup resisitor 10k or 20k)
-	int analogValue = analogRead(A7); // Read the analog value from pin A7
-
-	// The old protocol's +/- 1 CAN ID offset is no longer used for the new protocol IDs (0x6A8, 0x4A9, 0x330, etc.)
-	// However, if the base ID (0x6A8) is intended to shift, we apply it here.
-	// Assuming the new protocol uses fixed IDs (0x6A8, 0x4A9, 0x6A9, 0x6AB, 0x330, 0x332, 0x333) and does not shift.
-
-	// If using the old shifting logic for compatibility with the hardware switch:
-	if (analogValue < 512)
-	{ // Adjust the threshold as necessary
-	  // This block is left empty since the new protocol uses absolute IDs,
-	  // but I am keeping the structure for future protocol versioning if needed.
-	}
 
 	pinMode(LED_PIN, OUTPUT);
 	Serial.println("All OK"); // all ready to go !
@@ -329,10 +348,9 @@ void canRead()
 	int mux_id = (rxBuf[0] >> 5) & 0x07; // bits 7-5
 	int mux_index = rxBuf[0] & 0x0F;	 // bits 3-0
 
-	switch (rxId)
-	{
-	case HBO_CONTROL_ID: // 0x6A8: HBO Duty Cycle and Frequency (HBO1, HBO2 only)
-		if (mux_id == MUX_ID_HBO)
+	if (rxId == HBOControlCANAddress)
+	{ // 0x6A8(A)/0x6B0(B): HBO Duty Cycle and Frequency (HBO1, HBO2 only)
+		if (mux_id == MUX_ID_HBO && len >= 5)
 		{ // Must be Mux ID 2 for Half Bridge
 
 			// NEW MAPPING: Duty Cycle is 1:7 - 2:0 (16-bit)
@@ -358,10 +376,10 @@ void canRead()
 			}
 			DriveDigitalPin();
 		}
-		break;
-
-	case HBO_CONFIG_ID: // 0x6A9: HBO, SPI, AVI Configuration
-		if (mux_id == MUX_ID_HBO)
+	}
+	else if (rxId == HBOConfigCANAddress)
+	{ // 0x6A9(A)/0x6B1(B): HBO, SPI, AVI Configuration
+		if (mux_id == MUX_ID_HBO && len >= 2)
 		{ // Mux ID 2: HBO Configuration
 
 			// Byte 1: Bits 2-1: Safe State, Bit 0: Active State
@@ -432,17 +450,19 @@ void canRead()
 		}
 		else if (mux_id == MUX_ID_AVI)
 		{ // Mux ID 4: AVI Configuration
-			// Logic to store AVI configuration (Switch On/Off Thresholds) goes here.
-			// Thresholds are 16-bit (mV, 5000 = 5.00V)
-			// Note: The hardware may scale 10V to 5V, but the protocol expects 5V thresholds.
-			AviConfigs[mux_index].ON_TH = getUint16_MSBLSB(rxBuf, 2);  // 2:7 - 3:0
-			AviConfigs[mux_index].OFF_TH = getUint16_MSBLSB(rxBuf, 4); // 4:7 - 5:0
+			if (mux_index < 4)
+			{
+				// Logic to store AVI configuration (Switch On/Off Thresholds) goes here.
+				// Thresholds are 16-bit (mV, 5000 = 5.00V)
+				// Note: The hardware may scale 10V to 5V, but the protocol expects 5V thresholds.
+				AviConfigs[mux_index].ON_TH = getUint16_MSBLSB(rxBuf, 2);  // 2:7 - 3:0
+				AviConfigs[mux_index].OFF_TH = getUint16_MSBLSB(rxBuf, 4); // 4:7 - 5:0
+			}
 		}
-		break;
-
-	default:
+	}
+	else
+	{
 		// Ignore other CAN IDs
-		break;
 	}
 }
 
