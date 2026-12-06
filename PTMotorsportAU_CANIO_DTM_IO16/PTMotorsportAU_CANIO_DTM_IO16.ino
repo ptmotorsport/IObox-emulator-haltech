@@ -12,8 +12,10 @@ long unsigned int rxId; // storage for can data
 unsigned char len = 0;	// storage for can data // FIX: Added initialization and semicolon
 unsigned char rxBuf[8]; // storage for can data
 
-#define CAN0_INT 2 // Set INT to pin 2
-MCP_CAN CAN0(4);   // set CS pin to 4
+#define CAN0_INT 2				// Set INT to pin 2
+MCP_CAN CAN0(4);				// set CS pin to 4
+unsigned int canTxRetries = 0;	// storage for debugging can send retries
+unsigned int canTxFailures = 0; // storage for debugging can send failures
 
 #define LED_PIN A5 // Set CAN LED pin to analog pin 5
 
@@ -38,8 +40,13 @@ const long unsigned int SPI_STATUS_ID_1 = 0x332; // SPI 1-4 State/Voltage
 const long unsigned int SPI_STATUS_ID_2 = 0x333; // SPI 1-4 Frequency
 
 // The base CAN addresses are used here. They are adjusted in setup() based on A7 input.
-long unsigned int AVIsendCANAddress = AVI_STATUS_ID_1; // Used for AVI Status 1 (0x330)
-long unsigned int SPIsendCANAddress1 = SPI_STATUS_ID;  // Used for SPI Status (0x6AB)
+long unsigned int HBOControlCANAddress = HBO_CONTROL_ID; // Used for HBO Control 	(0x6A8)
+long unsigned int HBOConfigCANAddress = HBO_CONFIG_ID;	 // Used for HBO Config 		(0x6A9)
+long unsigned int HBOCStatusCANAddress = HBO_STATUS_ID;	 // Used for HBO Status 		(0x6AC)
+long unsigned int AVIsendCANAddress = AVI_STATUS_ID_1;	 // Used for AVI Status	 	(0x330)
+long unsigned int DPIsendCANAddress = SPI_STATUS_ID;	 // Used for SPI/DPI Status 	(0x6AB)
+long unsigned int SPIsendCANAddress1 = SPI_STATUS_ID_1;	 // Used for SPI 1 Status 	(0x6AB)
+long unsigned int SPIsendCANAddress2 = SPI_STATUS_ID_2;	 // Used for SPI 2 Status	(0x6AB)
 
 // Placeholder for old addresses; only kept if used for base adjustment
 long unsigned int KeepAliveCANAddress = 0x2C6; // Keep original keep-alive ID
@@ -122,11 +129,6 @@ AVIConfigStruct AviConfigs[4] = {
 	{65535, 65535},
 	{65535, 65535},
 	{65535, 65535}};
-// AVI value storage -- UNUSED
-int scaledvalue1 = 0; // storage for 12 bit analog value
-int scaledvalue2 = 0; // storage for 12 bit analog value
-int scaledvalue3 = 0; // storage for 12 bit analog value
-int scaledvalue4 = 0; // storage for 12 bit analog value
 
 // DPI 1 Freq Calculation storage
 volatile unsigned long lastTime = 0; // DI1 time storage (Freq read)
@@ -170,11 +172,42 @@ unsigned int getUint16_MSBLSB(unsigned char buf[], int msbIndex)
 	return ((unsigned int)buf[msbIndex] << 8) | (unsigned int)buf[msbIndex + 1];
 }
 
-// Function to extract 16-bit value from buffer (LSB at index, MSB at index+1)
-// Used for existing AVI/analog value structure
+/**
+ * @brief Extracts a 16-bit value from the buffer (LSB at index, MSB at index+1)
+ * Used for existing AVI/analog value structure
+ * @param buf The CAN receive buffer (rxBuf)
+ * @param lsbIndex The index of the Least Significant Byte (LSB)
+ * @return The 16-bit unsigned integer value.
+ */
 unsigned int getUint16_LSBMSB(unsigned char buf[], int lsbIndex)
 {
 	return (unsigned int)buf[lsbIndex] | ((unsigned int)buf[lsbIndex + 1] << 8);
+}
+
+/**
+ * @brief Sends a CAN message with retries and added delays as needed.
+ * @param id The CAN ID to send the message to.
+ * @param len The length of the data (0-8).
+ * @param data Pointer to the data buffer to send.
+ * @return true if the message was sent successfully, false if it failed after 3 attempts.
+ */
+bool SendCANMessage(uint16_t id, uint8_t len, uint8_t *data)
+{
+	const uint8_t MAX_RETRIES = 3;
+
+	for (uint8_t attempt = 0; attempt < MAX_RETRIES; attempt++)
+	{
+		if (CAN0.sendMsgBuf(id, 0, len, data) == CAN_OK)
+		{
+			return true;
+		}
+
+		canTxRetries++;
+		delayMicroseconds(200);
+	}
+
+	canTxFailures++;
+	return false;
 }
 
 void setup()
@@ -313,7 +346,9 @@ void loop()
 	}
 }
 
-// Interrupt service routine for DPI1 (frequency/duty cycle measurement)
+/**
+ * @brief  Interrupt service routine for DPI1 (frequency/duty cycle measurement)
+ */
 void handleDPI1Interrupt()
 {
 	unsigned long currentTime = micros();
@@ -577,7 +612,7 @@ void DriveDigitalPin()
 void SendKeepAlive()
 {
 	byte KeepAlive[5] = {0X10, 0x09, 0x0D, 0x01, 0x00};
-	CAN0.sendMsgBuf(KeepAliveCANAddress, 0, 5, KeepAlive);
+	SendCANMessage(KeepAliveCANAddress, 5, KeepAlive);
 }
 
 /**
@@ -629,8 +664,9 @@ void SendDPIValues_NewProtocol()
 
 		// Get values based on index
 		if (mux_index == 0)
-		{													 // DPI1/SPI1
-			state = (!digitalRead(DPI1input) != edgeSelect); // Current state for SPI1
+		{	 // DPI1/SPI1
+			DPI1in = !digitalRead(DPI1input);
+			state = (DPI1in != edgeSelect); // Current state for SPI1
 			SpiConfigs[mux_index].lastState = DPI1in;
 			duty = dutyCycle * 10;	// Duty Cycle * 10 (0-1000)
 			freq = frequency * 100; // Frequency * 100 (Hz, 1000 = 1000Hz)
@@ -672,8 +708,7 @@ void SendDPIValues_NewProtocol()
 		DPIdata[6] = (byte)(freq >> 8); // MSB
 		DPIdata[7] = (byte)freq;		// LSB
 
-		CAN0.sendMsgBuf(SPI_STATUS_ID, 0, 8, DPIdata);
-		delay(1); // Small delay to avoid flooding the bus when sending 4 messages sequentially
+		SendCANMessage(DPIsendCANAddress, 8, DPIdata);
 	}
 }
 
@@ -762,7 +797,7 @@ void SendAnalogAndSPIStatus()
 	// Byte 7: Bits 0-7 = Voltage LSBs (8 bits)
 	AVIdata1[7] |= avi_v[3] & 0xFF;
 
-	CAN0.sendMsgBuf(AVI_STATUS_ID_1, 0, 8, AVIdata1);
+	SendCANMessage(AVIsendCANAddress, 8, AVIdata1);
 
 	// SPI Voltage and State (0x332) - Uses the same 15-bit packing
 	byte SPIdata1[8] = {0};
@@ -801,7 +836,7 @@ void SendAnalogAndSPIStatus()
 	SPIdata1[6] |= (spi_v[3] >> 8) & 0x7F;
 	SPIdata1[7] |= spi_v[3] & 0xFF;
 
-	CAN0.sendMsgBuf(SPI_STATUS_ID_1, 0, 8, SPIdata1);
+	SendCANMessage(SPIsendCANAddress1, 8, SPIdata1);
 
 	// SPI Frequency (0x333)
 	byte SPIdata2[8] = {0};
@@ -825,7 +860,7 @@ void SendAnalogAndSPIStatus()
 	// SPI 2, 3, 4 Freq are 0 for all other DPIs (as per user request)
 	// SPIdata2[2-7] remain 0 (default initialized)
 
-	CAN0.sendMsgBuf(SPI_STATUS_ID_2, 0, 8, SPIdata2);
+	SendCANMessage(SPIsendCANAddress2, 8, SPIdata2);
 }
 
 /**
@@ -887,8 +922,7 @@ void SendHalfBridgeStatus()
 		HBOdata[6] = hs_current;
 		HBOdata[7] = 0; // Reserved
 
-		CAN0.sendMsgBuf(HBO_STATUS_ID, 0, 8, HBOdata);
-		delay(1); // Small delay to avoid flooding the bus when sending 4 messages sequentially
+		SendCANMessage(HBOCStatusCANAddress, 8, HBOdata);
 	}
 }
 
@@ -901,7 +935,7 @@ void debugPrint()
 	Serial.print("HBO1 Safe State: ");
 	Serial.println(safeStateDPO1);
 	Serial.print("HBO1 Active State: ");
-	Serial.println(activeStateDPO1);
+	Serial.println(activeStateDPO1==0 ? "LOW" : "HIGH");
 	Serial.println("--------");
 	// //AVi1
 	// // FIX: debugPrint uses 5V scaling?
@@ -915,7 +949,7 @@ void debugPrint()
 	// AVI2
 	Serial.print("AVI2: ");
 	Serial.print(map(analogRead(A1), 0, 1023, 0, 5000));
-	Serial.print(" || ON / OFF Threshold: ");
+	Serial.print(" || ON OFF Threshold: ");
 	Serial.print(AviConfigs[1].ON_TH);
 	Serial.print(" / ");
 	Serial.println(AviConfigs[1].OFF_TH);
@@ -943,7 +977,7 @@ void debugPrint()
 		Serial.print(", EdgeSelect: ");
 		Serial.print(SpiConfigs[i].edgeSelect ? "Rising" : "Falling");
 		Serial.print(", PullUp: ");
-		Serial.print(SpiConfigs[i].pullUp ? "Enaled" : "Disabled");
+		Serial.print(SpiConfigs[i].pullUp ? "Enabled" : "Disabled");
 		Serial.print(", LastState: ");
 		Serial.println(SpiConfigs[i].lastState ? "On" : "Off");
 	}
@@ -953,4 +987,9 @@ void debugPrint()
 	Serial.print("DPI1 Freq (Hz): ");
 	Serial.println((highTime + lowTime > 0) ? (1000000UL / (highTime + lowTime)) : 0);
 	interrupts();
+
+	Serial.println("CAN TX Retries / Failures: ");
+	Serial.print(canTxRetries);
+	Serial.print(" / ");
+	Serial.println(canTxFailures);
 }
